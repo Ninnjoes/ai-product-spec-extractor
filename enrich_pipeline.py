@@ -1,47 +1,42 @@
 import os
 import time
-from typing import Optional
 import pandas as pd
 from dotenv import load_dotenv
 from google import genai
-from pydantic import BaseModel, Field
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
-load_dotenv()
-api_key = os.getenv("GEMINI_API_KEY")
-if not api_key:
-    raise ValueError("❌ ไม่พบ GEMINI_API_KEY ในไฟล์ .env!")
+from schema import ProductSpec
 
-client = genai.Client(api_key=api_key)
-MODEL_NAME = "gemini-3.8-flash"
+MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
-class ProductSpec(BaseModel):
-    row_id: int = Field(description="ลำดับ row_id ที่ส่งเข้าไป")
-    brand: str = Field(description="ยี่ห้อสินค้า (ตัวพิมพ์ใหญ่ทั้งหมด เช่น ACER, ASUS, HP, DELL, APPLE, LENOVO, MSI, GIGABYTE)")
-    device_type: str = Field(description="ประเภทอุปกรณ์ เช่น Notebook, MacBook, Mac mini")
-    ram_gb: Optional[int] = Field(default=None, description="ความจุ RAM เป็นตัวเลข GB (ถ้าไม่ระบุให้ใส่ null)")
-    storage_gb: Optional[int] = Field(default=None, description="ความจุ SSD/Storage เป็น GB (เช่น 1TB = 1024, ถ้าไม่ระบุให้ใส่ null)")
-    screen_inch: Optional[float] = Field(default=None, description="ขนาดหน้าจอเป็นนิ้ว (ถ้าไม่ระบุให้ใส่ null)")
-    color: Optional[str] = Field(default=None, description="สีของตัวเครื่อง (ถ้าไม่ระบุให้ใส่ null)")
 
-def extract_batch(batch_df: pd.DataFrame) -> list[dict]:
-    """ส่งข้อมูลเป็นชุด (Batch) ให้ Gemini สกัดสเปคเป็น Structured JSON"""
+def get_genai_client() -> genai.Client:
+    load_dotenv()
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise ValueError("Missing GEMINI_API_KEY in environment or .env file.")
+    return genai.Client(api_key=api_key)
+
+
+def extract_batch(batch_df: pd.DataFrame, client: genai.Client | None = None) -> list[dict]:
+    """Send a batch of raw SKU titles to Gemini and enforce Pydantic ProductSpec validation."""
+    active_client = client or get_genai_client()
     items_text = "\n".join([f"row_id={idx}: {row['Product_Name']}" for idx, row in batch_df.iterrows()])
     prompt = f"""
-คุณคือผู้เชี่ยวชาญด้าน Data Engineering
-จงสกัดสเปคสินค้าจากชื่อสินค้าด้านล่างให้ตรงตาม Schema อย่างเคร่งครัด
-กฎสำคัญ:
-1. ห้ามเดาข้อมูลที่ไม่มีในชื่อสินค้า ถ้าไม่มีให้คืนค่า null
-2. brand ให้ใช้ตัวพิมพ์ใหญ่ทั้งหมด (เช่น APPLE, ACER, ASUS)
-3. สำหรับ screen_inch: หากมีเลขบอกขนาดจอในชื่อรุ่นหรือสเปค เช่น "13-inch", "14", "15", "16", "17", "S14", "LITE 16", "AL15", "X1504" หรือ "15-FC" ให้สกัดตัวเลขขนาดจอนั้นออกมา (เช่น 14.0, 15.0, 16.0)
+You are a senior Data Engineer extracting structured hardware attributes from e-commerce SKU titles.
+Strictly obey the JSON schema and these zero-hallucination rules:
+1. Never guess attributes absent from the title; return null when unspecified.
+2. Normalize `brand` to uppercase (e.g., APPLE, ACER, ASUS, DELL, HP, LENOVO, MSI, GIGABYTE).
+3. Extract `screen_inch` from explicit inch tokens or model-series screen codes (e.g., "13-inch", "S14", "LITE 16", "AL15", "X1504", "15-FC" -> 13.0, 14.0, 16.0, 15.0); return null for headless desktops like Mac mini.
+4. Convert TB storage tokens to integer GB (1TB -> 1024).
 
-รายการสินค้า:
+Product SKUs:
 {items_text}
 """
     for attempt in range(3):
         try:
-            response = client.models.generate_content(
+            response = active_client.models.generate_content(
                 model=MODEL_NAME,
                 contents=prompt,
                 config={
@@ -52,9 +47,11 @@ def extract_batch(batch_df: pd.DataFrame) -> list[dict]:
             )
             return [item.model_dump() for item in response.parsed]
         except Exception as e:
-            print(f"⚠️ รอบที่ {attempt + 1} มีปัญหา: {e}")
-            time.sleep(3)
+            backoff_sec = 2 ** (attempt + 1)
+            print(f"[Retry {attempt + 1}/3] Gemini batch error: {e} (sleeping {backoff_sec}s)")
+            time.sleep(backoff_sec)
     return []
+
 
 def format_worksheet(ws, currency_cols=None):
     currency_cols = currency_cols or set()
@@ -100,24 +97,24 @@ def format_worksheet(ws, currency_cols=None):
         max_len = max((len(str(ws.cell(row=r, column=col_idx).value or "")) for r in range(1, ws.max_row + 1)), default=10)
         ws.column_dimensions[col_letter].width = min(max(max_len + 4, 14), 55)
 
-def run_pipeline():
-    df = pd.read_excel("input_products.xlsx", sheet_name="Products_Data")
+
+def run_pipeline(input_excel: str = "input_products.xlsx", batch_size: int = 20):
+    client = get_genai_client()
+    df = pd.read_excel(input_excel, sheet_name="Products_Data")
     df["row_id"] = df.index
     total_rows = len(df)
-    batch_size = 20
 
-    print(f"🚀 เริ่มรัน AI Enrichment Pipeline ทั้งหมด {total_rows} รายการ (Batch ละ {batch_size})...")
+    print(f"[Pipeline] Enriching {total_rows} SKUs (batch_size={batch_size})...")
     extracted_records = []
 
     for start in range(0, total_rows, batch_size):
         end = min(start + batch_size, total_rows)
-        print(f"🤖 กำลังส่งแถวที่ {start + 1} - {end} ให้ {MODEL_NAME}...")
+        print(f"  -> Batch rows {start + 1}..{end} ({MODEL_NAME})")
         batch_df = df.iloc[start:end]
-        results = extract_batch(batch_df)
+        results = extract_batch(batch_df, client=client)
         extracted_records.extend(results)
-        time.sleep(1.5)  # หน่วงเวลากัน Rate Limit
+        time.sleep(1.5)
 
-    # รวมข้อมูลสเปคจาก AI กลับเข้าตารางเดิมด้วย row_id
     spec_df = pd.DataFrame(extracted_records).rename(columns={
         "brand": "Brand",
         "device_type": "Device_Type",
@@ -128,12 +125,9 @@ def run_pipeline():
     })
 
     merged_df = pd.merge(df, spec_df, on="row_id", how="left").drop(columns=["row_id"])
-    # จัดเรียงคอลัมน์ให้อ่านง่าย
-    merged_df["Color"] = merged_df["Color"].str.strip().str.title()
     cols_order = ["Brand", "Device_Type", "Screen_Inch", "RAM_GB", "Storage_GB", "Color", "Price_THB", "Product_Name", "Product_URL"]
-    merged_df = merged_df[cols_order]
+    merged_df = merged_df[[c for c in cols_order if c in merged_df.columns]]
 
-    # สร้างตารางวิเคราะห์ราคาแยกตาม Brand (Business Intelligence!)
     brand_summary = merged_df.groupby("Brand", as_index=False).agg(
         Total_Models=("Product_Name", "count"),
         Avg_Price_THB=("Price_THB", "mean"),
@@ -150,9 +144,8 @@ def run_pipeline():
         format_worksheet(writer.sheets["Enriched_Products"], currency_cols=price_cols)
         format_worksheet(writer.sheets["Brand_Analytics"], currency_cols=price_cols)
 
-    print(f"\n✅ เสร็จสมบูรณ์! สร้างไฟล์ '{output_file}' เรียบร้อยแล้ว")
-    print("\n📊 สรุปข้อมูลแยกตามแบรนด์:")
-    print(brand_summary.to_string(index=False))
+    print(f"[Done] Wrote '{output_file}' across {len(brand_summary)} brands.")
+
 
 if __name__ == "__main__":
     run_pipeline()

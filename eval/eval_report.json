@@ -1,0 +1,28 @@
+{
+  "evaluated_skus": 100,
+  "total_attribute_slots": 600,
+  "pydantic_schema_pass_rate_pct": 100.0,
+  "llm_overall_field_accuracy_pct": 100.0,
+  "regex_baseline_overall_accuracy_pct": 98.17,
+  "llm_screen_inch_accuracy_pct": 100.0,
+  "regex_screen_inch_accuracy_pct": 89.0,
+  "zero_hallucination_null_precision_pct": 100.0,
+  "per_field_accuracy_pct": {
+    "brand": 100.0,
+    "device_type": 100.0,
+    "screen_inch": 100.0,
+    "ram_gb": 100.0,
+    "storage_gb": 100.0,
+    "color": 100.0
+  },
+  "guardrail_tests": {
+    "unit_normalizers_passed": true,
+    "adversarial_cases_blocked": "4/4"
+  },
+  "batch_economics": {
+    "batch_size": 20,
+    "api_calls_per_1000_skus": 50,
+    "http_roundtrip_reduction_pct": 95.0,
+    "estimated_cost_per_1000_skus_usd": 0.028
+  }
+}

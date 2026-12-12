@@ -20,8 +20,9 @@ def load_data(file_source) -> pd.DataFrame:
         df["Color"] = df["Color"].astype("string").str.strip().str.title()
     return df
 
-LOCAL_EXCEL = "enriched_products_report.xlsx"
-SAMPLE_CSV = "sample_data/enriched_products_sample.csv"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+LOCAL_EXCEL = os.path.join(BASE_DIR, "enriched_products_report.xlsx")
+SAMPLE_CSV = os.path.join(BASE_DIR, "sample_data", "enriched_products_sample.csv")
 
 st.title("📊 AI-Enriched Product Market Analytics")
 st.caption("End-to-End Pipeline: Web Scraping → Gemini AI Spec Extraction (Pydantic) → Interactive BI Dashboard")
